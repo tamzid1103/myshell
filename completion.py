@@ -23,12 +23,15 @@ def get_command_candidates(prefix):
     """Return builtin commands and PATH executables matching prefix."""
     matches = set()
 
-    # 1. Built-in commands
+    # 1. Built-in commands and custom aliases
     try:
-        from builtin_cmds import BUILTINS
+        from builtin_cmds import BUILTINS, COMMAND_ALIASES
         for cmd in BUILTINS:
             if cmd.startswith(prefix):
                 matches.add(cmd)
+        for alias in COMMAND_ALIASES:
+            if alias.startswith(prefix):
+                matches.add(alias)
     except ImportError:
         pass
 

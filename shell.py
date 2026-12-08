@@ -46,7 +46,7 @@ except ImportError:
 # ── MyShell Module Imports ────────────────────────────────────────────
 import colors
 from parser import parse_input
-from builtin_cmds import is_builtin, run_builtin, setup_history
+from builtin_cmds import is_builtin, run_builtin, setup_history, resolve_alias
 from completion import setup_completion
 from colors import format_prompt, cyan, bold, yellow, red
 from executor import execute_command
@@ -106,8 +106,9 @@ def dispatch_segment(segment, background=False, last_exit_code=0):
             pipe_commands.append(cmd_globs)
         return execute_pipeline(pipe_commands, background=background)
 
-    # 3. Expand wildcards / globs (*, ?) for non-piped commands
+    # 3. Expand wildcards / globs (*, ?) and resolve command aliases
     tokens = expand_globs(tokens)
+    tokens = resolve_alias(tokens)
 
     # 3. Check for built-in commands (executed in parent process)
     clean_tokens, redirs, err = parse_redirections(tokens)

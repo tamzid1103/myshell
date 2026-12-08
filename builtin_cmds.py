@@ -515,7 +515,9 @@ def builtin_type(args):
 
     status = 0
     for cmd in args:
-        if cmd in BUILTINS:
+        if cmd in COMMAND_ALIASES:
+            print(f"{cmd} is aliased to '{COMMAND_ALIASES[cmd]}'")
+        elif cmd in BUILTINS:
             print(f"{cmd} is a shell builtin")
         else:
             search_path = os.environ.get("PATH") or os.defpath
@@ -597,6 +599,30 @@ def builtin_help(args):
 """
     print(help_text)
     return 0
+
+
+# ─── Command Aliases ──────────────────────────────────────────────────
+# Maps custom/fun alternate command names → standard shell/system commands.
+COMMAND_ALIASES = {
+    "jao":      "cd",
+    "notunbox": "mkdir",
+    "namkoron": "mv",
+}
+
+
+def resolve_alias(tokens):
+    """
+    Translate a custom command alias in tokens[0] to its target command.
+
+    Args:
+        tokens (list[str]): Command token list.
+
+    Returns:
+        list[str]: Token list with any matching alias replaced.
+    """
+    if tokens and tokens[0] in COMMAND_ALIASES:
+        return [COMMAND_ALIASES[tokens[0]]] + tokens[1:]
+    return tokens
 
 
 # ─── Builtin Dispatch Table ───────────────────────────────────────────

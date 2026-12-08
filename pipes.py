@@ -40,7 +40,7 @@ import sys
 import shutil
 from redirects import parse_redirections, apply_redirections
 from colors import yellow
-from builtin_cmds import is_builtin, run_builtin
+from builtin_cmds import is_builtin, run_builtin, resolve_alias
 from executor import check_destructive_command
 
 # SEC-08: Maximum number of commands allowed in a single pipeline.
@@ -109,6 +109,8 @@ def execute_pipeline(commands, background=False):
 
             if not clean_cmd:
                 sys.exit(0)
+
+            clean_cmd = resolve_alias(clean_cmd)
 
             # Security check: prevent catastrophic file/directory removal
             sec_err = check_destructive_command(clean_cmd)
