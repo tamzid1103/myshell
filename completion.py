@@ -23,17 +23,20 @@ def get_command_candidates(prefix):
     """Return builtin commands and PATH executables matching prefix."""
     matches = set()
 
-    # 1. Built-in commands
+    # 1. Built-in commands and custom aliases
     try:
-        from builtin_cmds import BUILTINS
+        from builtin_cmds import BUILTINS, COMMAND_ALIASES
         for cmd in BUILTINS:
             if cmd.startswith(prefix):
                 matches.add(cmd)
+        for alias in COMMAND_ALIASES:
+            if alias.startswith(prefix):
+                matches.add(alias)
     except ImportError:
         pass
 
-    # 2. Executables from PATH
-    path_dirs = os.environ.get("PATH", "").split(os.pathsep)
+    # 2. Executables from PATH (fallback to os.defpath if unset/empty)
+    path_dirs = (os.environ.get("PATH") or os.defpath).split(os.pathsep)
     for p_dir in path_dirs:
         if not p_dir or not os.path.isdir(p_dir):
             continue
@@ -76,9 +79,14 @@ def get_path_candidates(prefix):
     return sorted(formatted_matches)
 
 
+# Cache for current completion sequence to prevent repetitive disk rescans
+_cached_options = []
+
+
 def completer(text, state):
     """
     Completion callback invoked by readline.
+    Caches candidates when state == 0 to eliminate repetitive disk scanning loops.
 
     Args:
         text (str): The current word prefix being completed.
@@ -87,27 +95,29 @@ def completer(text, state):
     Returns:
         str or None: The completion candidate, or None when exhausted.
     """
+    global _cached_options
     if readline is None:
         return None
 
-    try:
-        line_buffer = readline.get_line_buffer()
-        begidx = readline.get_begidx()
-    except Exception:
-        line_buffer = ""
-        begidx = 0
+    if state == 0:
+        try:
+            line_buffer = readline.get_line_buffer()
+            begidx = readline.get_begidx()
+        except Exception:
+            line_buffer = ""
+            begidx = 0
 
-    # Determine if we're completing the command (first token) or an argument
-    prefix_line = line_buffer[:begidx].strip()
-    is_command_position = (prefix_line == "")
+        # Determine if we're completing the command (first token) or an argument
+        prefix_line = line_buffer[:begidx].strip()
+        is_command_position = (prefix_line == "")
 
-    if is_command_position and not text.startswith((".", "/", "~")):
-        options = get_command_candidates(text)
-    else:
-        options = get_path_candidates(text)
+        if is_command_position and not text.startswith((".", "/", "~")):
+            _cached_options = get_command_candidates(text)
+        else:
+            _cached_options = get_path_candidates(text)
 
-    if state < len(options):
-        return options[state]
+    if state < len(_cached_options):
+        return _cached_options[state]
     return None
 
 

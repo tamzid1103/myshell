@@ -40,6 +40,8 @@ import sys
 import shutil
 from redirects import parse_redirections, apply_redirections
 from colors import yellow
+from builtin_cmds import is_builtin, run_builtin, resolve_alias
+from executor import check_destructive_command
 
 # SEC-08: Maximum number of commands allowed in a single pipeline.
 # Prevents fork-bomb style DoS via `yes | yes | yes | ... (1000 times)`.
@@ -68,13 +70,13 @@ def execute_pipeline(commands, background=False):
     """
     if len(commands) < 2:
         # Should not happen (parser ensures at least 2 commands for a pipe)
-        print("myshell: pipe error: need at least two commands")
-        return
+        print("myshell: pipe error: need at least two commands", file=sys.stderr)
+        return 1
 
     # SEC-08: Enforce pipeline depth limit to prevent fork-bomb DoS.
     if len(commands) > MAX_PIPELINE_DEPTH:
-        print(f"myshell: pipe error: pipeline too long (max {MAX_PIPELINE_DEPTH} commands)")
-        return
+        print(f"myshell: pipe error: pipeline too long (max {MAX_PIPELINE_DEPTH} commands)", file=sys.stderr)
+        return 1
 
     # ── Create all pipes ───────────────────────────────────────────────
     # For N commands, we need N-1 pipes.
@@ -108,6 +110,14 @@ def execute_pipeline(commands, background=False):
             if not clean_cmd:
                 sys.exit(0)
 
+            clean_cmd = resolve_alias(clean_cmd)
+
+            # Security check: prevent catastrophic file/directory removal
+            sec_err = check_destructive_command(clean_cmd)
+            if sec_err:
+                print(sec_err, file=sys.stderr)
+                sys.exit(1)
+
             # Set up this child's stdin/stdout based on its position
             # in the pipeline.
 
@@ -139,24 +149,55 @@ def execute_pipeline(commands, background=False):
             # Apply any explicit file redirections for this command
             apply_redirections(redirs)
 
-            # SEC-01: Resolve binary to absolute path via shutil.which()
-            # before exec, preventing PATH injection attacks.
-            resolved = shutil.which(clean_cmd[0])
+            # If the command is a shell builtin, execute it directly in the subshell
+            if is_builtin(clean_cmd[0]):
+                try:
+                    res = run_builtin(clean_cmd[0], clean_cmd[1:])
+                    sys.exit(0 if res is None else res)
+                except SystemExit as se:
+                    sys.exit(se.code if se.code is not None else 0)
+                except Exception as e:
+                    if DEBUG:
+                        print(f"myshell: error executing builtin {clean_cmd[0]}: {e}", file=sys.stderr)
+                    else:
+                        print(f"myshell: error executing builtin {clean_cmd[0]}", file=sys.stderr)
+                    sys.exit(1)
+
+            # Resolve command path and verify file permissions
+            prog = clean_cmd[0]
+            resolved = None
+
+            if "/" in prog or os.path.exists(prog):
+                if os.path.isdir(prog):
+                    print(f"myshell: {prog}: Is a directory", file=sys.stderr)
+                    sys.exit(126)
+                if not os.path.exists(prog):
+                    print(f"myshell: {prog}: No such file or directory", file=sys.stderr)
+                    sys.exit(127)
+                if not os.access(prog, os.X_OK):
+                    print(f"myshell: permission denied: {prog}", file=sys.stderr)
+                    sys.exit(126)
+                resolved = os.path.abspath(prog)
+            else:
+                # SEC-01: Search PATH safely using shutil.which() with fallback to os.defpath
+                search_path = os.environ.get("PATH") or os.defpath
+                resolved = shutil.which(prog, path=search_path)
+
             if resolved is None:
-                print(f"myshell: command not found: {clean_cmd[0]}", file=sys.stderr)
+                print(f"myshell: command not found: {prog}", file=sys.stderr)
                 sys.exit(127)
             try:
                 # os.execv uses the exact resolved path — no PATH lookup.
                 os.execv(resolved, clean_cmd)
             except PermissionError:
-                print(f"myshell: permission denied: {clean_cmd[0]}", file=sys.stderr)
+                print(f"myshell: permission denied: {prog}", file=sys.stderr)
                 sys.exit(126)
             except Exception as e:
                 # SEC-10: Only expose internal details in debug mode.
                 if DEBUG:
-                    print(f"myshell: error executing {clean_cmd[0]}: {e}", file=sys.stderr)
+                    print(f"myshell: error executing {prog}: {e}", file=sys.stderr)
                 else:
-                    print(f"myshell: error executing {clean_cmd[0]}", file=sys.stderr)
+                    print(f"myshell: error executing {prog}", file=sys.stderr)
                 sys.exit(1)
 
         elif pid > 0:
@@ -165,11 +206,14 @@ def execute_pipeline(commands, background=False):
 
         else:
             # fork() failed — clean up before returning
-            print("myshell: error: fork failed during pipeline setup")
+            print("myshell: error: fork failed during pipeline setup", file=sys.stderr)
             # Close all pipe file descriptors to prevent leaks
             for read_fd, write_fd in pipe_fds:
                 try:
                     os.close(read_fd)
+                except OSError:
+                    pass
+                try:
                     os.close(write_fd)
                 except OSError:
                     pass
@@ -179,14 +223,20 @@ def execute_pipeline(commands, background=False):
                     os.waitpid(orphan_pid, 0)
                 except (ChildProcessError, OSError):
                     pass
-            return
+            return 1
 
     # ── Parent: Close ALL pipe file descriptors ────────────────────────
     # CRITICAL: If the parent doesn't close the write-end of each pipe,
     # the reading child will never receive EOF and will hang forever.
     for read_fd, write_fd in pipe_fds:
-        os.close(read_fd)
-        os.close(write_fd)
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+        try:
+            os.close(write_fd)
+        except OSError:
+            pass
 
     # ── Parent: Wait for ALL children to finish ────────────────────────
     pipeline_exit_code = 0

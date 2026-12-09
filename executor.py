@@ -39,9 +39,35 @@ import sys
 import shutil
 from redirects import parse_redirections, apply_redirections
 from colors import yellow, red
+import jobs as _jobs_registry
 
 # SEC-10: Set MYSHELL_DEBUG=1 to see full error details from child processes.
 DEBUG = os.environ.get("MYSHELL_DEBUG", "0") == "1"
+
+# Critical system directories and files protected against destructive removal commands
+PROTECTED_SYSTEM_PATHS = {
+    "/", "/bin", "/sbin", "/usr", "/usr/bin", "/usr/sbin",
+    "/etc", "/boot", "/dev", "/sys", "/proc", "/root",
+    "/etc/passwd", "/etc/shadow", "/etc/sudoers"
+}
+
+
+def check_destructive_command(clean_tokens):
+    """
+    Prevent accidental catastrophic deletion of root and critical system directories.
+    Blocks removal commands targeting protected paths (e.g., `rm -rf /` or expanded `/*`).
+    """
+    if not clean_tokens:
+        return None
+    cmd = os.path.basename(clean_tokens[0])
+    if cmd in ("rm", "rmdir", "unlink"):
+        for arg in clean_tokens[1:]:
+            if arg.startswith("-"):
+                continue  # skip flags like -r, -f
+            norm = os.path.normpath(os.path.expanduser(arg))
+            if norm in PROTECTED_SYSTEM_PATHS:
+                return f"myshell: security warning: removal of protected system path '{arg}' is blocked"
+    return None
 
 
 def execute_command(tokens, background=False):
@@ -76,34 +102,63 @@ def execute_command(tokens, background=False):
                 return 1
         return 0
 
+    # Security check: prevent catastrophic file/directory removal
+    sec_err = check_destructive_command(clean_tokens)
+    if sec_err:
+        print(sec_err, file=sys.stderr)
+        return 1
+
     pid = os.fork()
 
     if pid == 0:
         # ── CHILD PROCESS ──────────────────────────────────────────────
-        # Apply file descriptor redirections (<, >, >>) before exec
+        # Apply any explicit file redirections for this command
         apply_redirections(redirs)
 
-        # SEC-01: Resolve binary via shutil.which() before exec to prevent PATH injection
-        resolved = shutil.which(clean_tokens[0])
+        # Resolve command path and verify file permissions
+        prog = clean_tokens[0]
+        resolved = None
+
+        if "/" in prog or os.path.exists(prog):
+            if os.path.isdir(prog):
+                print(f"myshell: {prog}: Is a directory", file=sys.stderr)
+                sys.exit(126)
+            if not os.path.exists(prog):
+                print(f"myshell: {prog}: No such file or directory", file=sys.stderr)
+                sys.exit(127)
+            if not os.access(prog, os.X_OK):
+                print(f"myshell: permission denied: {prog}", file=sys.stderr)
+                sys.exit(126)
+            resolved = os.path.abspath(prog)
+        else:
+            # SEC-01: Search PATH safely using shutil.which() with fallback to os.defpath
+            search_path = os.environ.get("PATH") or os.defpath
+            resolved = shutil.which(prog, path=search_path)
+
         if resolved is None:
-            print(f"myshell: command not found: {clean_tokens[0]}", file=sys.stderr)
-            sys.exit(127)  # 127 = command not found
+            print(f"myshell: command not found: {prog}", file=sys.stderr)
+            sys.exit(127)  # 127 = command not found (standard convention)
+
         try:
+            # os.execv takes an absolute path — no PATH lookup performed.
             os.execv(resolved, clean_tokens)
         except PermissionError:
-            print(f"myshell: permission denied: {clean_tokens[0]}", file=sys.stderr)
-            sys.exit(126)  # 126 = permission denied
+            print(f"myshell: permission denied: {prog}", file=sys.stderr)
+            sys.exit(126)  # 126 = permission denied (standard convention)
         except Exception as e:
+            # SEC-10: Only expose internal error details in debug mode.
             if DEBUG:
-                print(f"myshell: error executing {clean_tokens[0]}: {e}", file=sys.stderr)
+                print(f"myshell: error executing {prog}: {e}", file=sys.stderr)
             else:
-                print(f"myshell: error executing {clean_tokens[0]}", file=sys.stderr)
+                print(f"myshell: error executing {prog}", file=sys.stderr)
             sys.exit(1)
 
     elif pid > 0:
         # ── PARENT PROCESS ─────────────────────────────────────────────
         if background:
-            print(yellow(f"[bg] started process {pid}"))
+            # Register in job table so `jobs` builtin can list it
+            jid = _jobs_registry.register(pid, clean_tokens)
+            print(yellow(f"[{jid}] {pid}  {' '.join(clean_tokens)}"))
             return 0
         else:
             try:
@@ -120,5 +175,6 @@ def execute_command(tokens, background=False):
                 return 0
 
     else:
+        # fork() returned a negative value — fork failed
         print("myshell: error: failed to create child process (fork failed)", file=sys.stderr)
         return 1

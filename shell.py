@@ -16,16 +16,13 @@ It continuously:
 
 Signal Handling (OS Concept):
     At startup, we set:
-        signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
-    This tells the Linux kernel to automatically clean up (reap) child
-    processes when they terminate. Without this, background processes
-    ('command &') would become zombies — entries stuck in the process
-    table because the parent never called wait() on them.
-
-    A zombie process has finished executing but still occupies a slot in
-    the kernel's process table. If too many accumulate, the system can't
-    create new processes. SIG_IGN prevents this entirely.
+    In v2.0 with exit code tracking ($?) and conditional operators (&&, ||),
+    the parent process needs accurate process exit statuses via os.waitpid().
+    Background processes ('command &') are cleaned up asynchronously using
+    non-blocking reaping: os.waitpid(-1, os.WNOHANG) on every loop iteration,
+    completely preventing zombie processes while preserving exit code accuracy.
 
 Usage:
     $ python3 shell.py
@@ -41,9 +38,15 @@ import os
 import sys
 import signal
 
+try:
+    import readline
+except ImportError:
+    pass
+
 # ── MyShell Module Imports ────────────────────────────────────────────
+import colors
 from parser import parse_input
-from builtin_cmds import is_builtin, run_builtin, setup_history
+from builtin_cmds import is_builtin, run_builtin, setup_history, resolve_alias
 from completion import setup_completion
 from colors import format_prompt, cyan, bold, yellow, red
 from executor import execute_command
@@ -51,6 +54,7 @@ from pipes import execute_pipeline
 from variables import expand_variables
 from globbing import expand_globs
 from redirects import parse_redirections
+import jobs as _jobs_registry
 
 
 def display_banner():
@@ -62,6 +66,7 @@ def display_banner():
 {cyan("║")}                                                              {cyan("║")}
 {cyan("║")}        A Custom Unix Shell — OS Lab Project                  {cyan("║")}
 {cyan("║")}        Type 'help' for available commands                    {cyan("║")}
+{cyan("║")}        Type 'color list' to customize terminal colors        {cyan("║")}
 {cyan("║")}                                                              {cyan("║")}
 {cyan("╚══════════════════════════════════════════════════════════════╝")}
 """
@@ -70,9 +75,9 @@ def display_banner():
 
 def get_prompt():
     """
-    Build the shell prompt string with ANSI colors.
+    Build the shell prompt string with ANSI colors and exit-code indicator.
     """
-    return format_prompt()
+    return format_prompt(last_exit_code=_last_exit_code)
 
 
 def dispatch_segment(segment, background=False, last_exit_code=0):
@@ -101,8 +106,9 @@ def dispatch_segment(segment, background=False, last_exit_code=0):
             pipe_commands.append(cmd_globs)
         return execute_pipeline(pipe_commands, background=background)
 
-    # 3. Expand wildcards / globs (*, ?) for non-piped commands
+    # 3. Expand wildcards / globs (*, ?) and resolve command aliases
     tokens = expand_globs(tokens)
+    tokens = resolve_alias(tokens)
 
     # 3. Check for built-in commands (executed in parent process)
     clean_tokens, redirs, err = parse_redirections(tokens)
@@ -178,20 +184,34 @@ def dispatch_line(parsed, last_exit_code=0):
 def reap_background_processes():
     """
     Reap any terminated background child processes without blocking.
-    Demonstrates asynchronous process cleanup via os.waitpid(-1, os.WNOHANG).
+
+    Uses the jobs registry to:
+      1. Non-blockingly collect exit statuses via os.waitpid(-1, WNOHANG)
+      2. Remove completed jobs from the registry
+      3. Print a completion notification (like bash's [1]+ Done  sleep 5)
+
+    This demonstrates asynchronous process management — the REPL never pauses
+    waiting for background jobs; it only collects them opportunistically.
     """
-    while True:
-        try:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
-            if pid <= 0:
-                break
-        except (ChildProcessError, OSError):
-            break
+    for pid, job, status in _jobs_registry.reap():
+        exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+        done_msg = f"Done ({exit_code})" if exit_code != 0 else "Done"
+        from colors import yellow
+        print(yellow(f"\n[{job['jid']}]+  {done_msg:<14}  {job['cmd']}"))
+
+
+# Call stack for source execution to prevent infinite recursive loops
+_active_source_stack = []
+MAX_SOURCE_DEPTH = 16
+
+# Module-level exit code — updated after each command so get_prompt() can read it
+_last_exit_code = 0
 
 
 def run_script(filepath, echo=True):
     """
     Execute commands from a script file sequentially (batch processing).
+    Includes loop and recursion depth protection.
 
     Args:
         filepath (str): Path to the script file.
@@ -200,6 +220,16 @@ def run_script(filepath, echo=True):
     Returns:
         int: Exit status of the last executed command.
     """
+    real_path = os.path.realpath(os.path.expanduser(filepath))
+    if real_path in _active_source_stack:
+        print(f"myshell: source: recursive loop detected for '{filepath}'", file=sys.stderr)
+        return 1
+
+    if len(_active_source_stack) >= MAX_SOURCE_DEPTH:
+        print(f"myshell: source: maximum script nesting depth ({MAX_SOURCE_DEPTH}) exceeded", file=sys.stderr)
+        return 1
+
+    _active_source_stack.append(real_path)
     try:
         with open(filepath, "r") as f:
             last_code = 0
@@ -223,6 +253,9 @@ def run_script(filepath, echo=True):
     except Exception as e:
         print(f"myshell: error reading {filepath}: {e}", file=sys.stderr)
         return 1
+    finally:
+        if _active_source_stack and _active_source_stack[-1] == real_path:
+            _active_source_stack.pop()
 
 
 def main():
@@ -252,15 +285,18 @@ def main():
         reap_background_processes()
         try:
             # ── READ: Get user input ───────────────────────────────────
+            colors.apply_text_color()
             raw_input_str = input(get_prompt())
 
         except EOFError:
             # User pressed Ctrl+D — end of input stream
+            colors.restore_terminal()
             print("\nExiting MyShell. Goodbye!")
             sys.exit(0)
 
         except KeyboardInterrupt:
             # User pressed Ctrl+C — cancel current input, don't exit
+            colors.restore_terminal()
             print()  # Move to a new line
             continue
 
@@ -268,7 +304,8 @@ def main():
             # SEC-09: stdin can raise OSError if the terminal is detached
             # (e.g., stdin is a broken pipe or the controlling tty is gone).
             # Exit cleanly rather than crashing with an unhandled exception.
-            print(f"\nmyshell: terminal error: {e}")
+            colors.restore_terminal()
+            print(f"\nmyshell: terminal error: {e}", file=sys.stderr)
             sys.exit(1)
 
         # ── EVAL: Parse the input ──────────────────────────────────────
@@ -280,6 +317,10 @@ def main():
 
         # ── DISPATCH: Route commands through conditional execution chain
         last_exit_code = dispatch_line(parsed, last_exit_code=last_exit_code)
+        # Expose exit code at module level so get_prompt() can read it
+        global _last_exit_code
+        _last_exit_code = last_exit_code
+        colors.restore_terminal()
 
 
 # ── Entry Point ───────────────────────────────────────────────────────
