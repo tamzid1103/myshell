@@ -136,3 +136,4 @@ def apply_redirections(redirections):
         except OSError as e:
             print(f"myshell: {stdout_file}: {e}", file=sys.stderr)
             sys.exit(1)
+

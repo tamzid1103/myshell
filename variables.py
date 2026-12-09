@@ -44,3 +44,4 @@ def expand_variables(tokens, last_exit_code=0):
         expanded.append(new_token)
 
     return expanded
+
